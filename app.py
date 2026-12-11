@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,7 +29,7 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/xml,text/xml,text/html,*/*;q=0.8",
+    "Accept": "application/xml,text/xml,text/html,application/xhtml+xml,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
@@ -97,6 +98,58 @@ def load_saved_key() -> str:
 def save_key(key: str) -> None:
     with open(KEY_FILE, "w", encoding="utf-8") as f:
         f.write(key.strip())
+
+
+def smart_get(url: str, timeout: int = 15) -> tuple[int, str, bytes, str]:
+    """Fetch URL with requests first, then Windows curl.exe fallback if WAF drops connection."""
+    last_err = ""
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
+        if resp.status_code == 200:
+            return resp.status_code, resp.url, resp.content, ""
+        last_err = f"HTTP {resp.status_code}"
+        if resp.status_code not in (403, 406, 429):
+            return resp.status_code, resp.url, resp.content, last_err
+    except Exception as e:
+        last_err = str(e)
+
+    # Fallback: Windows built-in curl.exe (uses Windows Schannel/HTTP2)
+    try:
+        proc = subprocess.run(
+            [
+                "curl",
+                "-sL",
+                "--max-time",
+                str(timeout),
+                "-A",
+                HEADERS["User-Agent"],
+                "-H",
+                f"Accept: {HEADERS['Accept']}",
+                "-H",
+                f"Accept-Language: {HEADERS['Accept-Language']}",
+                "-w",
+                "\n__STATUS__:%{http_code}__URL__:%{url_effective}",
+                url,
+            ],
+            capture_output=True,
+            timeout=timeout + 3,
+        )
+        raw = proc.stdout
+        marker = b"\n__STATUS__:"
+        idx = raw.rfind(marker)
+        if idx != -1:
+            body = raw[:idx]
+            meta = raw[idx + len(marker) :].decode("utf-8", errors="ignore")
+            m = re.match(r"(\d+)__URL__:(.*)", meta.strip())
+            if m:
+                code = int(m.group(1))
+                final_u = m.group(2).strip() or url
+                if code == 200 and body:
+                    return code, final_u, body, ""
+                return code, final_u, body, f"HTTP {code}"
+        return 0, url, b"", last_err or "Server closed connection."
+    except Exception as e:
+        return 0, url, b"", str(e)
 
 
 def extract_version(model_name: str) -> float:
@@ -452,11 +505,13 @@ def classify_page(row: pd.Series) -> str:
 
 
 def crawl_page(url: str) -> dict:
+    status, final_url, content, err = smart_get(url, timeout=12)
+    if status == 0 or not content:
+        return {"url": url, "status_code": status, "error": err or "Empty response"}
+
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=12, allow_redirects=True)
-        status = resp.status_code
-        final_url = resp.url
-        soup = BeautifulSoup(resp.text, "html.parser")
+        html = content.decode("utf-8", errors="replace")
+        soup = BeautifulSoup(html, "html.parser")
 
         title = soup.title.get_text(strip=True) if soup.title else ""
         meta_tag = soup.find("meta", attrs={"name": re.compile("^description$", re.I)})
@@ -482,7 +537,7 @@ def crawl_page(url: str) -> dict:
             elif href.startswith("http"):
                 external_links += 1
 
-        body_soup = BeautifulSoup(resp.text, "html.parser")
+        body_soup = BeautifulSoup(html, "html.parser")
         for tag in body_soup(["script", "style", "noscript", "nav", "footer", "header", "aside"]):
             tag.decompose()
         main_text = body_soup.get_text(separator="\n", strip=True)
@@ -511,7 +566,7 @@ def crawl_page(url: str) -> dict:
             "error": None,
         }
     except Exception as e:
-        return {"url": url, "status_code": 0, "error": str(e)}
+        return {"url": url, "status_code": status, "error": str(e)}
 
 
 def parse_xml_locs(xml_text: str) -> tuple[bool, List[str]]:
@@ -537,37 +592,41 @@ def fetch_sitemap_urls(sitemap_url: str, max_urls: int = 350) -> tuple[List[str]
         if url in visited or len(urls) >= max_urls:
             return
         visited.add(url)
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=15, allow_redirects=True)
-            if resp.status_code != 200:
+        status, final_url, content, err = smart_get(url, timeout=15)
+        if status != 200 or not content:
+            # Retry once without trailing slash if it ended with .xml/
+            if url.endswith(".xml/"):
+                alt_url = url[:-1]
+                status, final_url, content, err = smart_get(alt_url, timeout=15)
+            if status != 200 or not content:
                 if first_error is None:
-                    first_error = f"Website returned HTTP {resp.status_code} for {url}"
+                    first_error = err or f"HTTP {status} for {url}"
                 return
 
-            content = resp.content
-            if url.lower().endswith(".gz") or content[:2] == b"\x1f\x8b":
+        if url.lower().endswith(".gz") or content[:2] == b"\x1f\x8b":
+            try:
                 content = gzip.decompress(content)
-            xml_text = content.decode("utf-8", errors="replace")
+            except Exception:
+                pass
+        xml_text = content.decode("utf-8", errors="replace")
 
-            is_index, locs = parse_xml_locs(xml_text)
-            if not locs and first_error is None:
+        is_index, locs = parse_xml_locs(xml_text)
+        if not locs:
+            if first_error is None:
                 snippet = re.sub(r"\s+", " ", xml_text[:180]).strip()
                 first_error = f"No <loc> URLs found at {url}. Server returned: {snippet}"
-                return
+            return
 
-            if is_index:
-                for child_url in locs:
-                    if len(urls) >= max_urls:
-                        break
-                    _parse(child_url)
-            else:
-                for page_url in locs:
-                    urls.append(page_url)
-                    if len(urls) >= max_urls:
-                        break
-        except Exception as e:
-            if first_error is None:
-                first_error = str(e)
+        if is_index:
+            for child_url in locs:
+                if len(urls) >= max_urls:
+                    break
+                _parse(child_url)
+        else:
+            for page_url in locs:
+                urls.append(page_url)
+                if len(urls) >= max_urls:
+                    break
 
     _parse(sitemap_url.strip())
     deduped = list(dict.fromkeys(urls))[:max_urls]
@@ -974,6 +1033,16 @@ with tab4:
     col_crawl1, col_crawl2 = st.columns(2)
     start_sitemap_crawl = col_crawl1.button("🕷️ Crawl From Sitemap", type="primary")
     start_gsc_crawl = col_crawl2.button("📄 Or Crawl Uploaded Search Console Pages")
+
+    with st.expander("Or Upload a Saved Sitemap `.xml` File"):
+        xml_upload = st.file_uploader("Upload sitemap.xml saved from your browser", type=["xml"])
+        if xml_upload and st.button("🕷️ Crawl Uploaded XML File"):
+            xml_str = xml_upload.read().decode("utf-8", errors="replace")
+            _, xml_urls = parse_xml_locs(xml_str)
+            if not xml_urls:
+                st.error("No URLs found inside that XML file.")
+            else:
+                run_crawl_batch(xml_urls[:max_crawl])
 
     if start_sitemap_crawl:
         if not sitemap_input.strip().startswith("http"):
