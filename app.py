@@ -1,4 +1,5 @@
 import csv
+import gzip
 import io
 import json
 import os
@@ -26,7 +27,9 @@ HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
-    )
+    ),
+    "Accept": "application/xml,text/xml,text/html,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 if "retired_models" not in st.session_state:
@@ -181,7 +184,6 @@ def generate_with_smart_fallback(
     busy_models = []
     last_error = None
 
-    # Pass 1: try each model once (lowest cost first)
     for candidate in candidates:
         try:
             response = client.models.generate_content(
@@ -205,7 +207,6 @@ def generate_with_smart_fallback(
                 busy_models.append(candidate)
             attempts_log.append(f"{candidate}: {err_str[:120]}")
 
-    # Pass 2: if Google had temporary 503 spikes, wait 3s and retry the top busy models
     if busy_models:
         time.sleep(3)
         for candidate in busy_models[:4]:
@@ -513,35 +514,117 @@ def crawl_page(url: str) -> dict:
         return {"url": url, "status_code": 0, "error": str(e)}
 
 
-def fetch_sitemap_urls(sitemap_url: str, max_urls: int = 350) -> List[str]:
+def parse_xml_locs(xml_text: str) -> tuple[bool, List[str]]:
+    is_index = bool(re.search(r"<sitemapindex\b", xml_text, re.I)) or bool(
+        re.search(r"<sitemap\b", xml_text, re.I)
+    )
+    locs = re.findall(
+        r"<loc>\s*(?:<!\[CDATA\[)?\s*(https?://[^<\s\]]+)\s*(?:\]\]>)?\s*</loc>",
+        xml_text,
+        flags=re.I | re.S,
+    )
+    cleaned = [u.strip() for u in locs if u.strip().startswith("http")]
+    return is_index, list(dict.fromkeys(cleaned))
+
+
+def fetch_sitemap_urls(sitemap_url: str, max_urls: int = 350) -> tuple[List[str], Optional[str]]:
     urls = []
     visited = set()
+    first_error = None
 
     def _parse(url: str):
+        nonlocal first_error
         if url in visited or len(urls) >= max_urls:
             return
         visited.add(url)
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=15)
-            soup = BeautifulSoup(resp.text, "html.parser")
-            sitemaps = soup.find_all("sitemap")
-            if sitemaps:
-                for sm in sitemaps:
-                    loc = sm.find("loc")
-                    if loc and len(urls) < max_urls:
-                        _parse(loc.get_text(strip=True))
+            resp = requests.get(url, headers=HEADERS, timeout=15, allow_redirects=True)
+            if resp.status_code != 200:
+                if first_error is None:
+                    first_error = f"Website returned HTTP {resp.status_code} for {url}"
+                return
+
+            content = resp.content
+            if url.lower().endswith(".gz") or content[:2] == b"\x1f\x8b":
+                content = gzip.decompress(content)
+            xml_text = content.decode("utf-8", errors="replace")
+
+            is_index, locs = parse_xml_locs(xml_text)
+            if not locs and first_error is None:
+                snippet = re.sub(r"\s+", " ", xml_text[:180]).strip()
+                first_error = f"No <loc> URLs found at {url}. Server returned: {snippet}"
+                return
+
+            if is_index:
+                for child_url in locs:
+                    if len(urls) >= max_urls:
+                        break
+                    _parse(child_url)
             else:
-                for u in soup.find_all("url"):
-                    loc = u.find("loc")
-                    if loc:
-                        urls.append(loc.get_text(strip=True))
-                        if len(urls) >= max_urls:
-                            break
-        except Exception:
-            pass
+                for page_url in locs:
+                    urls.append(page_url)
+                    if len(urls) >= max_urls:
+                        break
+        except Exception as e:
+            if first_error is None:
+                first_error = str(e)
 
     _parse(sitemap_url.strip())
-    return list(dict.fromkeys(urls))[:max_urls]
+    deduped = list(dict.fromkeys(urls))[:max_urls]
+    return deduped, (None if deduped else first_error)
+
+
+def run_crawl_batch(urls: List[str]):
+    st.info(f"Crawling {len(urls)} URLs...")
+    progress = st.progress(0)
+    results = []
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        futures = {executor.submit(crawl_page, u): u for u in urls}
+        for i, fut in enumerate(as_completed(futures), 1):
+            r = fut.result()
+            issues = []
+            if r.get("status_code", 0) != 200:
+                issues.append(f"HTTP {r.get('status_code')}")
+            if r.get("title_length", 0) == 0:
+                issues.append("Missing Title")
+            elif r.get("title_length", 0) > 65:
+                issues.append("Title Too Long")
+            if r.get("meta_length", 0) == 0:
+                issues.append("Missing Meta Desc")
+            if r.get("h1_count", 0) == 0:
+                issues.append("Missing H1")
+            elif r.get("h1_count", 0) > 1:
+                issues.append("Multiple H1s")
+            if r.get("word_count", 0) < 300:
+                issues.append("Thin Content (<300 words)")
+            if r.get("schema_count", 0) == 0:
+                issues.append("No Schema")
+
+            results.append(
+                {
+                    "URL": r.get("url"),
+                    "Status": r.get("status_code"),
+                    "Word_Count": r.get("word_count", 0),
+                    "Title_Chars": r.get("title_length", 0),
+                    "Meta_Chars": r.get("meta_length", 0),
+                    "H1_Count": r.get("h1_count", 0),
+                    "Internal_Links": r.get("internal_links", 0),
+                    "Schema_Blocks": r.get("schema_count", 0),
+                    "Issues_Found": ", ".join(issues) if issues else "Clean",
+                    "Title": r.get("title", ""),
+                }
+            )
+            progress.progress(i / len(urls))
+
+    crawl_df = pd.DataFrame(results)
+    st.success("Crawl Complete!")
+    st.dataframe(crawl_df, use_container_width=True, height=450)
+    st.download_button(
+        "⬇️ Download Technical Crawl Report (CSV)",
+        data=crawl_df.to_csv(index=False).encode("utf-8"),
+        file_name="technical_seo_crawl.csv",
+        mime="text/csv",
+    )
 
 
 def run_gemini_page_audit(
@@ -888,62 +971,35 @@ with tab4:
     )
     max_crawl = st.slider("Max pages to crawl", min_value=20, max_value=350, value=300, step=10)
 
-    if st.button("🕷️ Start Site Crawl"):
+    col_crawl1, col_crawl2 = st.columns(2)
+    start_sitemap_crawl = col_crawl1.button("🕷️ Crawl From Sitemap", type="primary")
+    start_gsc_crawl = col_crawl2.button("📄 Or Crawl Uploaded Search Console Pages")
+
+    if start_sitemap_crawl:
         if not sitemap_input.strip().startswith("http"):
             st.error("Please enter a valid sitemap URL starting with https:// or http://")
         else:
             with st.spinner("Reading sitemap..."):
-                urls = fetch_sitemap_urls(sitemap_input.strip(), max_urls=max_crawl)
+                urls, err = fetch_sitemap_urls(sitemap_input.strip(), max_urls=max_crawl)
             if not urls:
-                st.error("No URLs found in that sitemap. Check the URL (some sites use /sitemap_index.xml).")
-            else:
-                st.info(f"Found {len(urls)} URLs. Crawling now...")
-                progress = st.progress(0)
-                results = []
-                with ThreadPoolExecutor(max_workers=5) as executor:
-                    futures = {executor.submit(crawl_page, u): u for u in urls}
-                    for i, fut in enumerate(as_completed(futures), 1):
-                        r = fut.result()
-                        issues = []
-                        if r.get("status_code", 0) != 200:
-                            issues.append(f"HTTP {r.get('status_code')}")
-                        if r.get("title_length", 0) == 0:
-                            issues.append("Missing Title")
-                        elif r.get("title_length", 0) > 65:
-                            issues.append("Title Too Long")
-                        if r.get("meta_length", 0) == 0:
-                            issues.append("Missing Meta Desc")
-                        if r.get("h1_count", 0) == 0:
-                            issues.append("Missing H1")
-                        elif r.get("h1_count", 0) > 1:
-                            issues.append("Multiple H1s")
-                        if r.get("word_count", 0) < 300:
-                            issues.append("Thin Content (<300 words)")
-                        if r.get("schema_count", 0) == 0:
-                            issues.append("No Schema")
-
-                        results.append(
-                            {
-                                "URL": r.get("url"),
-                                "Status": r.get("status_code"),
-                                "Word_Count": r.get("word_count", 0),
-                                "Title_Chars": r.get("title_length", 0),
-                                "Meta_Chars": r.get("meta_length", 0),
-                                "H1_Count": r.get("h1_count", 0),
-                                "Internal_Links": r.get("internal_links", 0),
-                                "Schema_Blocks": r.get("schema_count", 0),
-                                "Issues_Found": ", ".join(issues) if issues else "Clean",
-                                "Title": r.get("title", ""),
-                            }
-                        )
-                        progress.progress(i / len(urls))
-
-                crawl_df = pd.DataFrame(results)
-                st.success("Crawl Complete!")
-                st.dataframe(crawl_df, use_container_width=True, height=450)
-                st.download_button(
-                    "⬇️ Download Technical Crawl Report (CSV)",
-                    data=crawl_df.to_csv(index=False).encode("utf-8"),
-                    file_name="technical_seo_crawl.csv",
-                    mime="text/csv",
+                st.error(
+                    f"Could not extract URLs from sitemap. {err or 'Check the URL (some sites use /sitemap_index.xml).'}"
                 )
+            else:
+                run_crawl_batch(urls)
+
+    if start_gsc_crawl:
+        if merged_df is None or "Page" not in merged_df.columns:
+            st.warning("Upload your Search Console `.zip` or `Pages.csv` in the left sidebar first.")
+        else:
+            gsc_urls = []
+            for p in merged_df["Page"].tolist():
+                if str(p).startswith("http"):
+                    gsc_urls.append(str(p))
+                elif base_domain.strip():
+                    gsc_urls.append(base_domain.strip().rstrip("/") + normalize_path(str(p)))
+            gsc_urls = list(dict.fromkeys(gsc_urls))[:max_crawl]
+            if not gsc_urls:
+                st.warning("Enter your Website Base URL in the left sidebar so full URLs can be built.")
+            else:
+                run_crawl_batch(gsc_urls)
